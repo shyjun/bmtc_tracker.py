@@ -746,6 +746,7 @@ _fb_anchor: Optional[tuple[float, float]] = None
 _fb_move_notified = False
 _fb_trigger_point: Optional[tuple[float, float]] = None
 _fb_zone_warned: set[str] = set()
+_fb_prev_pos: dict[str, tuple[float, float]] = {}
 _was_idle = False
 _last_good_refresh: Optional[datetime] = None
 _last_good_location: Optional[str] = None
@@ -1671,11 +1672,12 @@ def print_idle_status(trip_info: dict[str, Any]) -> None:
 
 def _reset_fallback_state() -> None:
     """Clear location-fallback per-window state (call at Schedule Started / new day)."""
-    global _fb_anchor, _fb_move_notified, _fb_trigger_point
+    global _fb_anchor, _fb_move_notified, _fb_trigger_point, _fb_prev_pos
     _fb_anchor = None
     _fb_move_notified = False
     _fb_trigger_point = None
     _fb_zone_warned.clear()
+    _fb_prev_pos.clear()
 
 
 def check_location_fallback(
@@ -1689,14 +1691,14 @@ def check_location_fallback(
     window. Stages, each one-shot per window:
       time_to_leave_zone entry -> queue time-to-leave notification
       last_call_move_m past the trigger point -> last-call notification
-      boarding_zone entry -> "Bus arrived at ..." notification
-      end_zone entry -> mark COMPLETED (main loop sleeps till next window)
+      boarding_zone entry -> "Bus arrived at ..." notification (only if moving toward destination)
+      end_zone entry -> mark COMPLETED (main loop sleeps till next window, only if moving toward destination)
     Plus a generic move_alert_m heads-up when the bus moves far from its
     first-seen idle position regardless of zones.
     Shares _travel_alert_fired / _last_call_fired / _boarding_notified with
     trip mode so a trip appearing later never double-fires.
     """
-    global _fb_anchor, _fb_move_notified, _fb_trigger_point
+    global _fb_anchor, _fb_move_notified, _fb_trigger_point, _fb_prev_pos
 
     lf = entry.get("location_fallback")
     if not lf:
@@ -1722,6 +1724,35 @@ def check_location_fallback(
     if _fb_anchor is None:
         _fb_anchor = (lat, lon)
         log(f"[fallback] {name}: idle anchor set at ({lat}, {lon})")
+
+    # Direction check: track previous position per entry to verify
+    # the bus is moving toward the schedule's destination (not away from it)
+    prev_pos = _fb_prev_pos.get(name)
+    moving_toward_dest = True  # default: allow on first sighting
+    if prev_pos is not None:
+        prev_lat, prev_lon = prev_pos
+        lat_change = lat - prev_lat
+        # Determine expected direction from schedule source/destination
+        # Morning: Muttanalluru (south, ~12.83) -> KR Market (north, ~12.96) = lat increases
+        # Afternoon: KR Market (north) -> Muttanalluru (south) = lat decreases
+        src = entry.get("source", "").lower()
+        dst = entry.get("destination", "").lower()
+        if "muttanalluru" in src and "kr market" in dst:
+            # Morning: expect northward (lat increase)
+            moving_toward_dest = lat_change > 0
+        elif "kr market" in src and "muttanalluru" in dst:
+            # Afternoon: expect southward (lat decrease)
+            moving_toward_dest = lat_change < 0
+        else:
+            # Fallback: use entry name heuristic
+            if "morning" in name.lower():
+                moving_toward_dest = lat_change > 0
+            elif "afternoon" in name.lower():
+                moving_toward_dest = lat_change < 0
+        if not moving_toward_dest:
+            log(f"[fallback] {name}: wrong direction (lat_change={lat_change:+.6f}), suppressing boarding/end alerts")
+    # Update previous position for next poll
+    _fb_prev_pos[name] = (lat, lon)
 
     def _zone_dist(zone_key: str) -> Optional[tuple[float, float]]:
         """Return (distance_m, radius_m) if zone resolves, else None."""
@@ -1780,12 +1811,12 @@ def check_location_fallback(
             fired_this_poll = True
             log(f"[fallback] {name}: last call ({trig:.0f}m past trigger)")
 
-    # Stage 3: boarding zone entry
+    # Stage 3: boarding zone entry (only if moving toward destination)
     if not _boarding_notified.get(name):
         z = _zone_dist("boarding_zone")
         if z is not None:
             dist, zrad = z
-            if dist <= zrad:
+            if dist <= zrad and moving_toward_dest:
                 boarding_location = alert.get("boarding_location") or "boarding point"
                 notify_alert_message(
                     f"Bus arrived at {boarding_location}" + tails
@@ -1793,16 +1824,18 @@ def check_location_fallback(
                 _boarding_notified[name] = True
                 fired_this_poll = True
                 log(f"[fallback] {name}: boarding zone entry")
+            elif dist <= zrad and not moving_toward_dest:
+                log(f"[fallback] {name}: boarding zone entered but wrong direction, suppressed")
 
     # Stage 4: end zone -> COMPLETED (deferred until boarding fired if a
     # boarding zone is configured, since its radius can be smaller and sit
-    # inside the end zone)
+    # inside the end zone; only if moving toward destination)
     if lf.get("end_zone"):
         z = _zone_dist("end_zone")
         if z is not None:
             dist, zrad = z
             boarding_pending = lf.get("boarding_zone") and not _boarding_notified.get(name)
-            if dist <= zrad and not boarding_pending:
+            if dist <= zrad and not boarding_pending and moving_toward_dest:
                 end_name = alert.get("alert_end_location") or "end zone"
                 queue_notify(
                     f"{name} alert completed — bus crossed {end_name}." + tails
@@ -1810,6 +1843,8 @@ def check_location_fallback(
                 entry["_state"] = "COMPLETED"
                 fired_this_poll = True
                 log(f"[fallback] {name}: end zone entry -> COMPLETED")
+            elif dist <= zrad and not boarding_pending and not moving_toward_dest:
+                log(f"[fallback] {name}: end zone entered but wrong direction, suppressed")
 
     # Generic movement heads-up, checked last and skipped when a zone stage
     # fired this poll (bus appearing mid-route and entering a zone at once
