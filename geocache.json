@@ -5,13 +5,13 @@
     "name": "Abbaiah Circle Sarjapura"
   },
   "agara junction": {
-    "lat": 12.92464,
-    "lon": 77.64937,
+    "lat": 12.92468,
+    "lon": 77.64998,
     "name": "Agara Junction"
   },
   "ambedkar nagara": {
-    "lat": 12.89914,
-    "lon": 77.71286,
+    "lat": 12.89929,
+    "lon": 77.71273,
     "name": "Ambedkar Nagara"
   },
   "baguru": {
@@ -30,18 +30,18 @@
     "name": "Basappa Circle"
   },
   "bellanduru gate sjp road": {
-    "lat": 12.91864,
-    "lon": 77.66931,
+    "lat": 12.91858,
+    "lon": 77.66991,
     "name": "Bellanduru Gate SJP Road"
   },
   "bengaluru dairy circle": {
-    "lat": 12.93709,
-    "lon": 77.60105,
+    "lat": 12.9372,
+    "lon": 77.60176,
     "name": "Bengaluru Dairy Circle"
   },
   "carmelram gate": {
-    "lat": 12.90343,
-    "lon": 77.70399,
+    "lat": 12.90352,
+    "lon": 77.70401,
     "name": "Carmelram Gate"
   },
   "chambenahalli": {
@@ -60,8 +60,8 @@
     "name": "Chikka Thirupathi"
   },
   "chokkasandra cross": {
-    "lat": 12.87355,
-    "lon": 77.73402,
+    "lat": 12.87348,
+    "lon": 77.73409,
     "name": "Chokkasandra Cross"
   },
   "crystal apartment sarjapura road": {
@@ -85,8 +85,8 @@
     "name": "Dodda Thimmasandra Gate"
   },
   "doddakannalli": {
-    "lat": 12.90715,
-    "lon": 77.69554,
+    "lat": 12.90731,
+    "lon": 77.69556,
     "name": "Doddakannalli"
   },
   "dommasandra": {
@@ -105,8 +105,8 @@
     "name": "Ganagaluru Circle"
   },
   "gopasandra gate": {
-    "lat": 12.85252,
-    "lon": 77.72986,
+    "lat": 12.85251,
+    "lon": 77.73,
     "name": "Gopasandra Gate"
   },
   "hadosiddapura": {
@@ -115,88 +115,88 @@
     "name": "Hadosiddapura"
   },
   "harohalli gate": {
-    "lat": 12.86523,
-    "lon": 77.73251,
+    "lat": 12.8652,
+    "lon": 77.73261,
     "name": "Harohalli Gate"
   },
   "head start school gate": {
-    "lat": 12.86121,
-    "lon": 77.73234,
+    "lat": 12.86118,
+    "lon": 77.73246,
     "name": "Head Start School Gate"
   },
   "hosur road junction": {
-    "lat": 12.93203,
-    "lon": 77.61318,
-    "name": "Hosur Road junction"
+    "lat": 12.93215,
+    "lon": 77.61323,
+    "name": "Hosur Road Junction"
   },
   "ibbaluru": {
-    "lat": 12.92135,
-    "lon": 77.66195,
+    "lat": 12.9216,
+    "lon": 77.66176,
     "name": "Ibbaluru"
   },
   "jakkasandra": {
-    "lat": 12.92454,
-    "lon": 77.63826,
+    "lat": 12.92481,
+    "lon": 77.63802,
     "name": "Jakkasandra"
   },
   "junnasandra gate wipro regional office": {
-    "lat": 12.91068,
-    "lon": 77.68451,
+    "lat": 12.91086,
+    "lon": 77.68439,
     "name": "Junnasandra Gate Wipro Regional Office"
   },
   "kaggalipura cross": {
-    "lat": 12.85588,
-    "lon": 77.73117,
+    "lat": 12.85555,
+    "lon": 77.73111,
     "name": "Kaggalipura Cross"
   },
   "kaikondrahalli": {
-    "lat": 12.91402,
-    "lon": 77.67714,
+    "lat": 12.91419,
+    "lon": 77.67711,
     "name": "Kaikondrahalli"
   },
   "kodathi gate": {
-    "lat": 12.89653,
-    "lon": 77.7203,
+    "lat": 12.8966,
+    "lon": 77.72037,
     "name": "Kodathi Gate"
   },
   "kommasandra gate": {
     "lat": 12.87093,
-    "lon": 77.73381,
+    "lon": 77.73389,
     "name": "Kommasandra Gate"
   },
   "koramangala 1st block": {
-    "lat": 12.9249,
-    "lon": 77.63458,
+    "lat": 12.92501,
+    "lon": 77.63448,
     "name": "Koramangala 1st Block"
   },
   "koramangala water tank": {
-    "lat": 12.92754,
-    "lon": 77.62067,
+    "lat": 12.92749,
+    "lon": 77.62124,
     "name": "Koramangala Water Tank"
   },
   "kr market": {
-    "lat": 12.96154,
-    "lon": 77.57736,
+    "lat": 12.95916,
+    "lon": 77.57711,
     "name": "KR Market (Kalasipalya)"
   },
   "kudure mukha colony": {
-    "lat": 12.92553,
-    "lon": 77.62563,
+    "lat": 12.92572,
+    "lon": 77.6254,
     "name": "Kudure Mukha Colony"
   },
   "lakkasandra": {
-    "lat": 12.94383,
-    "lon": 77.59713,
+    "lat": 12.94318,
+    "lon": 77.59735,
     "name": "Lakkasandra"
   },
   "lalbagh hopcoms": {
-    "lat": 12.95122,
-    "lon": 77.59132,
+    "lat": 12.95134,
+    "lon": 77.59126,
     "name": "Lalbagh Hopcoms"
   },
   "lalbagh main gate": {
-    "lat": 12.95427,
-    "lon": 77.58449,
+    "lat": 12.95408,
+    "lon": 77.58554,
     "name": "Lalbagh Main Gate"
   },
   "mahal chowdadenahalli": {
@@ -215,23 +215,23 @@
     "name": "Mugaluru"
   },
   "muneshwara devasthana": {
-    "lat": 12.93638,
-    "lon": 77.60651,
+    "lat": 12.93646,
+    "lon": 77.6066,
     "name": "Muneshwara Devasthana"
   },
   "muttanalluru": {
-    "lat": 12.83243,
-    "lon": 77.73456,
+    "lat": 12.83246,
+    "lon": 77.73463,
     "name": "Muttanalluru"
   },
   "muttanalluru cross": {
-    "lat": 12.88735,
-    "lon": 77.73838,
+    "lat": 12.8872,
+    "lon": 77.73836,
     "name": "Muttanalluru Cross"
   },
   "muttanalluru gate": {
     "lat": 12.84306,
-    "lon": 77.72747,
+    "lon": 77.72752,
     "name": "Muttanalluru Gate"
   },
   "muttanalluru junction": {
@@ -240,8 +240,8 @@
     "name": "Muttanalluru Junction"
   },
   "nimhans hospital": {
-    "lat": 12.93871,
-    "lon": 77.59824,
+    "lat": 12.93989,
+    "lon": 77.59775,
     "name": "Nimhans Hospital"
   },
   "pandithana agrahara junction": {
@@ -250,8 +250,8 @@
     "name": "Pandithana Agrahara Junction"
   },
   "radhareddy layout": {
-    "lat": 12.90869,
-    "lon": 77.68985,
+    "lat": 12.90883,
+    "lon": 77.6897,
     "name": "Radhareddy Layout"
   },
   "rama devasthana sarjapur": {
@@ -275,13 +275,13 @@
     "name": "Sompura Gate"
   },
   "st francis college": {
-    "lat": 12.92432,
-    "lon": 77.63124,
+    "lat": 12.92441,
+    "lon": 77.63086,
     "name": "St francis College"
   },
   "st johns hospital": {
-    "lat": 12.92933,
-    "lon": 77.61594,
+    "lat": 12.92959,
+    "lon": 77.61584,
     "name": "St Johns Hospital"
   },
   "subramanya swamy temple": {
@@ -290,8 +290,8 @@
     "name": "Subramanya swamy Temple"
   },
   "sulikunte": {
-    "lat": 12.89228,
-    "lon": 77.72851,
+    "lat": 12.89246,
+    "lon": 77.72846,
     "name": "Sulikunte"
   },
   "thigalara chowdenahalli cross": {
@@ -315,13 +315,13 @@
     "name": "Town Hall"
   },
   "wilson garden 7th cross": {
-    "lat": 12.94699,
-    "lon": 77.59436,
+    "lat": 12.94684,
+    "lon": 77.59465,
     "name": "Wilson Garden 7th Cross"
   },
   "wipro campus sarjapura road": {
-    "lat": 12.89885,
-    "lon": 77.71371,
+    "lat": 12.89903,
+    "lon": 77.71354,
     "name": "Wipro Campus Sarjapura Road"
   },
   "yamare": {
