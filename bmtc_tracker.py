@@ -857,6 +857,20 @@ def notify_resumed() -> None:
         log_error(f"Warning: pkill fallback failed: {e}")
 
 
+def notify_tracking_started(
+    schedule_name: str,
+    bus_num: str,
+    entry: dict[str, Any],
+) -> None:
+    """Notify that a schedule window opened while the tool was already running."""
+    msg = (
+        f"Tracking started — {schedule_name} "
+        f"({entry['start']}-{entry['end']}) — Bus {bus_num} "
+        f"— {datetime.now():%a %d %b %H:%M:%S}"
+    )
+    notify_alert_message(msg)
+
+
 def queue_notify(message: str) -> None:
     """Queue a notification to be sent after a gap from the previous one.
 
@@ -2060,6 +2074,7 @@ def main() -> None:
     _active_schedule: Optional[str] = None
     _completed_notified: set[str] = set()
     _current_date = datetime.now().date()
+    first_iteration = True
 
     while True:
         if always_track:
@@ -2086,8 +2101,11 @@ def main() -> None:
 
         active_schedule_list = schedule
         active = get_active_window_name(now, active_schedule_list)
+        suppress_start_notify = first_iteration
+        first_iteration = False
 
         if active:
+            active_entry = next((e for e in schedule if e["name"] == active), None)
             if active != _active_schedule:
                 if _active_schedule is not None:
                     log(f"{_active_schedule} Schedule Ended")
@@ -2097,8 +2115,15 @@ def main() -> None:
                 _stale_notified = False
                 _stale_since = None
                 _reset_fallback_state()
+                if active_entry is not None:
+                    if suppress_start_notify:
+                        log(
+                            f"Started inside active {active} window; "
+                            "start notification suppressed."
+                        )
+                    else:
+                        notify_tracking_started(active, bus_num, active_entry)
 
-            active_entry = next((e for e in schedule if e["name"] == active), None)
             is_completed = active_entry and active_entry.get("_state") == "COMPLETED"
 
             if is_completed:
