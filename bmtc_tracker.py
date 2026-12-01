@@ -11,6 +11,7 @@ Run with -h for usage info.
 import atexit
 import io
 import json
+import math
 import os
 import signal
 import subprocess
@@ -36,6 +37,16 @@ VERSION = "0.9.0"
 NOTIFY_GAP_SECS = 20
 SLEEP_HEARTBEAT_SECS = 30 * 60
 SLEEP_GAP_SECS = 120
+
+# Location-fallback direction/completion guards.
+FB_DIR_MIN_MOVE_M = 120.0       # net movement needed before judging direction
+FB_DIR_WINDOW_SECS = 180.0      # rolling position-history window
+FB_DIR_MAX_ANGLE = 90.0         # max bearing error to call it "toward destination"
+FB_DIR_CONFIRM_STREAK = 2       # consecutive "toward" polls before completing
+FB_SOURCE_RADIUS_M = 2000.0     # bus must be seen this close to the schedule source
+FB_END_APPROACH_MARGIN_M = 300.0  # must be this far outside the end zone first
+FB_VERIFY_SECS = 600.0          # quiet watching period after a fallback completion
+TRIP_END_NEAR_M = 3000.0        # GPS must get this close to the end stop for trip completion
 _http_timeout = 10
 LIST_VEHICLES_URL = "https://bmtcmobileapi.karnataka.gov.in/WebAPI/ListVehicles"
 TRIP_DETAILS_URL = "https://bmtcmobileapi.karnataka.gov.in/WebAPI/VehicleTripDetails_v2"
@@ -746,7 +757,14 @@ _fb_anchor: Optional[tuple[float, float]] = None
 _fb_move_notified = False
 _fb_trigger_point: Optional[tuple[float, float]] = None
 _fb_zone_warned: set[str] = set()
-_fb_prev_pos: dict[str, tuple[float, float]] = {}
+_fb_history: dict[str, list[tuple[float, float, float]]] = {}
+_fb_toward_streak: dict[str, int] = {}
+_fb_source_seen: dict[str, bool] = {}
+_fb_outside_end: dict[str, bool] = {}
+_fb_verify_until: dict[str, float] = {}
+_trip_end_near: dict[str, bool] = {}
+_trip_end_hold_logged: set[str] = set()
+_completed_notified: set[str] = set()
 _was_idle = False
 _last_good_refresh: Optional[datetime] = None
 _last_good_location: Optional[str] = None
@@ -1161,6 +1179,124 @@ def _resolve_zone(zone_cfg: Any) -> Optional[tuple[float, float, float]]:
     return None
 
 
+def _station_coords(station: Optional[str]) -> Optional[tuple[float, float]]:
+    """Look up a station's (lat, lon) in the geocache, or None."""
+    if not station:
+        return None
+    _load_geocache()
+    entry = _geocache.get(_normalize(station))
+    if not isinstance(entry, dict):
+        return None
+    try:
+        return float(entry["lat"]), float(entry["lon"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _geo_distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Approximate distance in metres using an equirectangular projection."""
+    mid_lat = math.radians((lat1 + lat2) / 2.0)
+    dx = (lon2 - lon1) * math.cos(mid_lat)
+    dy = lat2 - lat1
+    return math.hypot(dx, dy) * 111320.0
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Initial bearing in degrees (0 = north, clockwise) from point 1 to point 2."""
+    mid_lat = math.radians((lat1 + lat2) / 2.0)
+    dx = (lon2 - lon1) * math.cos(mid_lat)
+    dy = lat2 - lat1
+    return math.degrees(math.atan2(dx, dy))
+
+
+def _angle_diff_deg(a: float, b: float) -> float:
+    """Smallest absolute difference between two bearings, in [0, 180]."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def _distance_to_station_m(
+    trip_info: dict[str, Any], station: Optional[str]
+) -> Optional[float]:
+    """Distance in metres from the bus to a geocached station, or None."""
+    coords = _station_coords(station)
+    lat = trip_info.get("latitude")
+    lon = trip_info.get("longitude")
+    if coords is None or lat is None or lon is None:
+        return None
+    try:
+        return _geo_distance_m(float(lat), float(lon), coords[0], coords[1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _record_fb_sample(
+    name: str, lat: float, lon: float, now_ts: Optional[float] = None
+) -> list[tuple[float, float, float]]:
+    """Append a position sample to the rolling fallback history."""
+    if now_ts is None:
+        now_ts = time.time()
+    hist = _fb_history.setdefault(name, [])
+    hist.append((now_ts, lat, lon))
+    cutoff = now_ts - FB_DIR_WINDOW_SECS
+    while len(hist) > 1 and hist[0][0] < cutoff:
+        hist.pop(0)
+    if len(hist) > 60:
+        del hist[:-60]
+    return hist
+
+
+def _fb_movement(name: str) -> Optional[tuple[float, float]]:
+    """Return (metres_moved, bearing) over the history window, or None if too small."""
+    hist = _fb_history.get(name)
+    if not hist:
+        return None
+    _, ref_lat, ref_lon = hist[0]
+    _, lat, lon = hist[-1]
+    moved = _geo_distance_m(ref_lat, ref_lon, lat, lon)
+    if moved < FB_DIR_MIN_MOVE_M:
+        return None
+    return moved, _bearing_deg(ref_lat, ref_lon, lat, lon)
+
+
+def _update_fb_direction(
+    entry: dict[str, Any], lat: float, lon: float, now_ts: float
+) -> Optional[bool]:
+    """Judge whether the bus is moving toward the schedule destination.
+
+    Returns True (toward), False (away), or None (not enough movement to tell).
+    Updates the per-entry consecutive-toward streak.
+    """
+    name = entry["name"]
+    _record_fb_sample(name, lat, lon, now_ts)
+    movement = _fb_movement(name)
+    if movement is None:
+        if _fb_toward_streak.get(name, 0) > 0:
+            log(
+                f"[fallback] {name}: direction unknown "
+                f"(movement < {FB_DIR_MIN_MOVE_M:.0f}m); streak reset"
+            )
+        _fb_toward_streak[name] = 0
+        return None
+
+    moved, move_bearing = movement
+    dest = _station_coords(entry.get("destination"))
+    if dest is None:
+        _fb_toward_streak[name] = 0
+        return None
+
+    dest_bearing = _bearing_deg(lat, lon, dest[0], dest[1])
+    diff = _angle_diff_deg(move_bearing, dest_bearing)
+    toward = diff <= FB_DIR_MAX_ANGLE
+    streak = _fb_toward_streak.get(name, 0) + 1 if toward else 0
+    _fb_toward_streak[name] = streak
+    log(
+        f"[fallback] {name}: moved {moved:.0f}m, bearing {move_bearing:.0f}\u00b0, "
+        f"destination {dest_bearing:.0f}\u00b0 ({diff:.0f}\u00b0 off) -> "
+        f"{'toward' if toward else 'away'} destination (streak {streak})"
+    )
+    return toward
+
+
 ################################################################################
 # Travel Alerts
 ################################################################################
@@ -1418,6 +1554,13 @@ def _check_alert_positional(
     name = entry["name"]
     was_fired = _travel_alert_fired.get(name, False)
 
+    # Geographic sanity latch: remember if the GPS actually got close to the
+    # alert end location during this trip. A stop-index jump alone must not
+    # complete the alert from far away.
+    end_dist = _distance_to_station_m(trip_info, alert["alert_end_location"])
+    if end_dist is not None and end_dist <= TRIP_END_NEAR_M:
+        _trip_end_near[name] = True
+
     boarding_location = alert.get("boarding_location")
     if boarding_location and not _boarding_notified.get(name):
         routes = get_route_details(trip_data)
@@ -1445,12 +1588,22 @@ def _check_alert_positional(
                 break
 
     if current_idx >= end_idx:
+        if end_dist is not None and not _trip_end_near.get(name, False):
+            if name not in _trip_end_hold_logged:
+                _trip_end_hold_logged.add(name)
+                log(
+                    f"[alert] {name}: stop index past "
+                    f"{alert['alert_end_location']} but GPS is {end_dist:.0f}m "
+                    "away; not completing"
+                )
+            return
         if was_fired:
             notify_resumed()
             _travel_alert_fired.pop(name, None)
         _last_call_fired.pop(name, None)
         _boarding_notified.pop(name, None)
         entry["_state"] = "COMPLETED"
+        entry["_completion_source"] = "trip"
         return
 
     if current_idx >= start_idx:
@@ -1638,6 +1791,8 @@ def check_travel_alerts(
             _boarding_notified.pop(entry["name"], None)
             _trip_start_anchor.pop(entry["name"], None)
             _trip_start_fired.pop(entry["name"], None)
+            _trip_end_near.pop(entry["name"], None)
+            _trip_end_hold_logged.discard(entry["name"])
             continue
 
         if not matches_route(trip_info, entry):
@@ -1646,6 +1801,8 @@ def check_travel_alerts(
             _boarding_notified.pop(entry["name"], None)
             _trip_start_anchor.pop(entry["name"], None)
             _trip_start_fired.pop(entry["name"], None)
+            _trip_end_near.pop(entry["name"], None)
+            _trip_end_hold_logged.discard(entry["name"])
             continue
 
         if entry.get("alert_on_trip_start"):
@@ -1686,12 +1843,16 @@ def print_idle_status(trip_info: dict[str, Any]) -> None:
 
 def _reset_fallback_state() -> None:
     """Clear location-fallback per-window state (call at Schedule Started / new day)."""
-    global _fb_anchor, _fb_move_notified, _fb_trigger_point, _fb_prev_pos
+    global _fb_anchor, _fb_move_notified, _fb_trigger_point
     _fb_anchor = None
     _fb_move_notified = False
     _fb_trigger_point = None
     _fb_zone_warned.clear()
-    _fb_prev_pos.clear()
+    _fb_history.clear()
+    _fb_toward_streak.clear()
+    _fb_source_seen.clear()
+    _fb_outside_end.clear()
+    _fb_verify_until.clear()
 
 
 def check_location_fallback(
@@ -1705,14 +1866,18 @@ def check_location_fallback(
     window. Stages, each one-shot per window:
       time_to_leave_zone entry -> queue time-to-leave notification
       last_call_move_m past the trigger point -> last-call notification
-      boarding_zone entry -> "Bus arrived at ..." notification (only if moving toward destination)
-      end_zone entry -> mark COMPLETED (main loop sleeps till next window, only if moving toward destination)
+      boarding_zone entry -> "Bus arrived at ..." notification (only while
+        approaching from the schedule source and not moving away)
+      end_zone entry -> provisional COMPLETED (requires a confirmed approach
+        from the source and sustained movement toward the destination)
+    A fallback COMPLETED is provisional: the main loop keeps polling for a
+    short verification period so a wrong-direction pass can be re-armed.
     Plus a generic move_alert_m heads-up when the bus moves far from its
     first-seen idle position regardless of zones.
     Shares _travel_alert_fired / _last_call_fired / _boarding_notified with
     trip mode so a trip appearing later never double-fires.
     """
-    global _fb_anchor, _fb_move_notified, _fb_trigger_point, _fb_prev_pos
+    global _fb_anchor, _fb_move_notified, _fb_trigger_point
 
     lf = entry.get("location_fallback")
     if not lf:
@@ -1739,34 +1904,14 @@ def check_location_fallback(
         _fb_anchor = (lat, lon)
         log(f"[fallback] {name}: idle anchor set at ({lat}, {lon})")
 
-    # Direction check: track previous position per entry to verify
-    # the bus is moving toward the schedule's destination (not away from it)
-    prev_pos = _fb_prev_pos.get(name)
-    moving_toward_dest = True  # default: allow on first sighting
-    if prev_pos is not None:
-        prev_lat, prev_lon = prev_pos
-        lat_change = lat - prev_lat
-        # Determine expected direction from schedule source/destination
-        # Morning: Muttanalluru (south, ~12.83) -> KR Market (north, ~12.96) = lat increases
-        # Afternoon: KR Market (north) -> Muttanalluru (south) = lat decreases
-        src = entry.get("source", "").lower()
-        dst = entry.get("destination", "").lower()
-        if "muttanalluru" in src and "kr market" in dst:
-            # Morning: expect northward (lat increase)
-            moving_toward_dest = lat_change > 0
-        elif "kr market" in src and "muttanalluru" in dst:
-            # Afternoon: expect southward (lat decrease)
-            moving_toward_dest = lat_change < 0
-        else:
-            # Fallback: use entry name heuristic
-            if "morning" in name.lower():
-                moving_toward_dest = lat_change > 0
-            elif "afternoon" in name.lower():
-                moving_toward_dest = lat_change < 0
-        if not moving_toward_dest:
-            log(f"[fallback] {name}: wrong direction (lat_change={lat_change:+.6f}), suppressing boarding/end alerts")
-    # Update previous position for next poll
-    _fb_prev_pos[name] = (lat, lon)
+    # Direction check: use a rolling displacement over several minutes and
+    # compare its bearing with the bearing to the schedule destination.
+    # A single noisy GPS fix must not flip the verdict.
+    now_ts = time.time()
+    moving_toward_dest = _update_fb_direction(entry, lat, lon, now_ts)
+    toward_streak = _fb_toward_streak.get(name, 0)
+    confirmed_toward = moving_toward_dest is True and toward_streak >= FB_DIR_CONFIRM_STREAK
+    not_away = moving_toward_dest is not False
 
     def _zone_dist(zone_key: str) -> Optional[tuple[float, float]]:
         """Return (distance_m, radius_m) if zone resolves, else None."""
@@ -1787,6 +1932,37 @@ def check_location_fallback(
         if _fb_anchor is None:
             return 0.0
         return bus_pt.distance(Point(_fb_anchor[1], _fb_anchor[0])) * 111320
+
+    # Approach gate: the bus must have been seen near the schedule source
+    # since this window started, and outside the end zone earlier in the
+    # window. This stops the return leg (or an unrelated pass) from
+    # completing the alert.
+    src_coords = _station_coords(entry.get("source"))
+    if src_coords is None:
+        source_gate = True  # cannot verify; rely on the direction check
+    else:
+        src_dist = _geo_distance_m(lat, lon, src_coords[0], src_coords[1])
+        if src_dist <= FB_SOURCE_RADIUS_M:
+            if not _fb_source_seen.get(name):
+                log(
+                    f"[fallback] {name}: seen near source "
+                    f"{entry.get('source')} ({src_dist:.0f}m)"
+                )
+            _fb_source_seen[name] = True
+        source_gate = _fb_source_seen.get(name, False)
+
+    end_resolved = _resolve_zone(lf.get("end_zone"))
+    if end_resolved is None:
+        outside_gate = True
+    else:
+        _ez_lat, _ez_lon, _ez_rad = end_resolved
+        if _geo_distance_m(lat, lon, _ez_lat, _ez_lon) > _ez_rad + FB_END_APPROACH_MARGIN_M:
+            if not _fb_outside_end.get(name):
+                log(f"[fallback] {name}: outside end zone, approach recorded")
+            _fb_outside_end[name] = True
+        outside_gate = _fb_outside_end.get(name, False)
+
+    approach_ok = source_gate and outside_gate
 
     fired_this_poll = False
 
@@ -1825,12 +2001,13 @@ def check_location_fallback(
             fired_this_poll = True
             log(f"[fallback] {name}: last call ({trig:.0f}m past trigger)")
 
-    # Stage 3: boarding zone entry (only if moving toward destination)
+    # Stage 3: boarding zone entry (only while approaching from the source
+    # and not moving away from the destination)
     if not _boarding_notified.get(name):
         z = _zone_dist("boarding_zone")
         if z is not None:
             dist, zrad = z
-            if dist <= zrad and moving_toward_dest:
+            if dist <= zrad and not_away and approach_ok:
                 boarding_location = alert.get("boarding_location") or "boarding point"
                 notify_alert_message(
                     f"Bus arrived at {boarding_location}" + tails
@@ -1838,27 +2015,42 @@ def check_location_fallback(
                 _boarding_notified[name] = True
                 fired_this_poll = True
                 log(f"[fallback] {name}: boarding zone entry")
-            elif dist <= zrad and not moving_toward_dest:
-                log(f"[fallback] {name}: boarding zone entered but wrong direction, suppressed")
+            elif dist <= zrad and not approach_ok:
+                log(
+                    f"[fallback] {name}: boarding zone entered but "
+                    "not approaching from schedule source, suppressed"
+                )
+            elif dist <= zrad and not not_away:
+                log(f"[fallback] {name}: boarding zone entered but moving away, suppressed")
 
     # Stage 4: end zone -> COMPLETED (deferred until boarding fired if a
     # boarding zone is configured, since its radius can be smaller and sit
-    # inside the end zone; only if moving toward destination)
+    # inside the end zone). Requires a confirmed approach from the source
+    # and sustained movement toward the destination.
     if lf.get("end_zone"):
         z = _zone_dist("end_zone")
         if z is not None:
             dist, zrad = z
             boarding_pending = lf.get("boarding_zone") and not _boarding_notified.get(name)
-            if dist <= zrad and not boarding_pending and moving_toward_dest:
+            if dist <= zrad and not boarding_pending and confirmed_toward and approach_ok:
                 end_name = alert.get("alert_end_location") or "end zone"
                 queue_notify(
                     f"{name} alert completed — bus crossed {end_name}." + tails
                 )
                 entry["_state"] = "COMPLETED"
+                entry["_completion_source"] = "fallback"
+                _fb_verify_until[name] = time.monotonic() + FB_VERIFY_SECS
                 fired_this_poll = True
-                log(f"[fallback] {name}: end zone entry -> COMPLETED")
-            elif dist <= zrad and not boarding_pending and not moving_toward_dest:
-                log(f"[fallback] {name}: end zone entered but wrong direction, suppressed")
+                log(f"[fallback] {name}: end zone entry -> COMPLETED (provisional)")
+            elif dist <= zrad and not boarding_pending:
+                if not approach_ok:
+                    reason = "not approaching from schedule source"
+                else:
+                    reason = "direction not confirmed"
+                log(
+                    f"[fallback] {name}: end zone entered but {reason}, "
+                    "completion suppressed"
+                )
 
     # Generic movement heads-up, checked last and skipped when a zone stage
     # fired this poll (bus appearing mid-route and entering a zone at once
@@ -1878,6 +2070,101 @@ def check_location_fallback(
                 + tails
             )
             _fb_move_notified = True
+
+
+def _rearm_fallback(entry: dict[str, Any], reason: str) -> None:
+    """Undo a provisional fallback completion so alerts can fire again."""
+    name = entry["name"]
+    entry["_state"] = "ACTIVE"
+    entry.pop("_completion_source", None)
+    _completed_notified.discard(name)
+    _boarding_notified.pop(name, None)
+    _fb_verify_until.pop(name, None)
+    _fb_toward_streak[name] = 0
+    _trip_end_near.pop(name, None)
+    _trip_end_hold_logged.discard(name)
+    log(f"[fallback] {name}: alert re-armed — {reason}")
+
+
+def check_fallback_rearm(
+    trip_info: dict[str, Any],
+    entry: dict[str, Any],
+    bus_num: str,
+) -> None:
+    """Re-arm a provisional fallback completion if the bus was only passing.
+
+    A completion is re-armed when the bus leaves the end zone heading back
+    toward the schedule source, or when a matching trip appears while the bus
+    is away from the end zone. A genuine arrival continues toward the
+    destination and stays completed.
+    """
+    if entry.get("_state") != "COMPLETED":
+        return
+    if entry.get("_completion_source") != "fallback":
+        return
+    if not is_in_window(datetime.now(), entry):
+        return
+
+    lf = entry.get("location_fallback")
+    if not lf:
+        return
+    lat = trip_info.get("latitude")
+    lon = trip_info.get("longitude")
+    if lat is None or lon is None:
+        return
+    try:
+        lat = float(lat)
+        lon = float(lon)
+    except (TypeError, ValueError):
+        return
+
+    name = entry["name"]
+    _record_fb_sample(name, lat, lon, time.time())
+
+    end_resolved = _resolve_zone(lf.get("end_zone"))
+    if end_resolved is None:
+        return
+    end_lat, end_lon, end_rad = end_resolved
+    end_dist = _geo_distance_m(lat, lon, end_lat, end_lon)
+
+    if not trip_info.get("is_idle") and matches_route(trip_info, entry):
+        if end_dist > end_rad + FB_END_APPROACH_MARGIN_M:
+            _rearm_fallback(entry, "matching trip appeared away from end zone")
+        return
+
+    if end_dist <= end_rad + FB_END_APPROACH_MARGIN_M:
+        return
+
+    src_coords = _station_coords(entry.get("source"))
+    if src_coords is None:
+        return
+    movement = _fb_movement(name)
+    if movement is None:
+        return
+    moved, move_bearing = movement
+    src_bearing = _bearing_deg(lat, lon, src_coords[0], src_coords[1])
+    if _angle_diff_deg(move_bearing, src_bearing) <= FB_DIR_MAX_ANGLE:
+        _rearm_fallback(
+            entry,
+            f"left end zone toward source ({moved:.0f}m, bearing {move_bearing:.0f}\u00b0)",
+        )
+
+
+def check_completed_fallback_rearms(
+    trip_info: dict[str, Any],
+    schedule: list[dict[str, Any]],
+    bus_num: str,
+) -> None:
+    """Run re-arm checks for every provisionally completed fallback alert."""
+    now = datetime.now()
+    for entry in schedule:
+        if entry.get("_state") != "COMPLETED":
+            continue
+        if entry.get("_completion_source") != "fallback":
+            continue
+        if not is_in_window(now, entry):
+            continue
+        check_fallback_rearm(trip_info, entry, bus_num)
 
 
 ################################################################################
@@ -1946,6 +2233,7 @@ def monitor(
         print_idle_status(trip_info)
         if schedule:
             now = datetime.now()
+            check_completed_fallback_rearms(trip_info, schedule, bus_num)
             for entry in schedule:
                 if not is_in_window(now, entry):
                     continue
@@ -1960,6 +2248,7 @@ def monitor(
         if _was_idle:
             _was_idle = False
         if schedule:
+            check_completed_fallback_rearms(trip_info, schedule, bus_num)
             check_travel_alerts(trip_info, trip_data, schedule)
         return
 
@@ -2072,7 +2361,6 @@ def main() -> None:
     print_startup_banner(config, bus_num, vehicle_id, always_track)
 
     _active_schedule: Optional[str] = None
-    _completed_notified: set[str] = set()
     _current_date = datetime.now().date()
     first_iteration = True
 
@@ -2089,11 +2377,14 @@ def main() -> None:
             _current_date = new_date
             for entry in schedule:
                 entry["_state"] = "ACTIVE"
+                entry.pop("_completion_source", None)
             _travel_alert_fired.clear()
             _last_call_fired.clear()
             _boarding_notified.clear()
             _trip_start_anchor.clear()
             _trip_start_fired.clear()
+            _trip_end_near.clear()
+            _trip_end_hold_logged.clear()
             _completed_notified.clear()
             _reset_fallback_state()
             log("New day. All schedules reset.")
@@ -2125,6 +2416,9 @@ def main() -> None:
                         notify_tracking_started(active, bus_num, active_entry)
 
             is_completed = active_entry and active_entry.get("_state") == "COMPLETED"
+            completion_source = (
+                active_entry.get("_completion_source") if active_entry else None
+            )
 
             if is_completed:
                 if active not in _completed_notified:
@@ -2133,32 +2427,56 @@ def main() -> None:
                     log_separator()
                     print_blank()
                     _completed_notified.add(active)
-                    next_dt = find_next_window(datetime.now(), schedule)
-                    target_name = ""
-                    if next_dt:
-                        for e in schedule:
-                            if not e.get("enabled", False):
-                                continue
-                            t = time_str_to_time(e["start"])
-                            if next_dt.strftime("%a") in e["days"] and t == next_dt.time():
-                                target_name = f"{e['name']} at {e['start']}"
-                                log(f"Next schedule: {target_name}")
-                                break
-                    else:
-                        log("No upcoming schedules.")
-                    if _active_schedule is not None:
-                        log(f"{_active_schedule} Schedule Ended")
+                    if completion_source == "fallback":
+                        log(
+                            f"{active}: provisional completion — watching "
+                            f"{format_wait_duration(FB_VERIFY_SECS)} for a "
+                            "wrong-direction pass before sleeping."
+                        )
                         print_blank()
-                        _active_schedule = None
-                    if next_dt:
-                        sleep_secs = (next_dt - datetime.now()).total_seconds()
-                        if sleep_secs > 0:
-                            if target_name:
-                                log(f"Sleeping for {format_wait_duration(sleep_secs)} till {target_name}")
-                            sleep_until(next_dt)
-                        continue
-                    sleep_until(datetime.now() + timedelta(hours=1))
+
+                # A fallback completion is provisional: keep polling briefly so
+                # a wrong-way pass through the end zone can be re-armed.
+                verify_until = _fb_verify_until.get(active, 0.0)
+                if completion_source == "fallback" and time.monotonic() < verify_until:
+                    monitor(
+                        session,
+                        vehicle_id,
+                        bus_num,
+                        offline_after,
+                        poll_interval,
+                        schedule,
+                        active,
+                    )
+                    sleep_until(datetime.now() + timedelta(seconds=poll_interval))
                     continue
+
+                next_dt = find_next_window(datetime.now(), schedule)
+                target_name = ""
+                if next_dt:
+                    for e in schedule:
+                        if not e.get("enabled", False):
+                            continue
+                        t = time_str_to_time(e["start"])
+                        if next_dt.strftime("%a") in e["days"] and t == next_dt.time():
+                            target_name = f"{e['name']} at {e['start']}"
+                            log(f"Next schedule: {target_name}")
+                            break
+                else:
+                    log("No upcoming schedules.")
+                if _active_schedule is not None:
+                    log(f"{_active_schedule} Schedule Ended")
+                    print_blank()
+                    _active_schedule = None
+                if next_dt:
+                    sleep_secs = (next_dt - datetime.now()).total_seconds()
+                    if sleep_secs > 0:
+                        if target_name:
+                            log(f"Sleeping for {format_wait_duration(sleep_secs)} till {target_name}")
+                        sleep_until(next_dt)
+                    continue
+                sleep_until(datetime.now() + timedelta(hours=1))
+                continue
             else:
                 monitor(session, vehicle_id, bus_num, offline_after, poll_interval, schedule, active)
 
