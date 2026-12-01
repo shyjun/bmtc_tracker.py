@@ -761,10 +761,12 @@ _fb_history: dict[str, list[tuple[float, float, float]]] = {}
 _fb_toward_streak: dict[str, int] = {}
 _fb_source_seen: dict[str, bool] = {}
 _fb_outside_end: dict[str, bool] = {}
+_fb_wrong_way: dict[str, bool] = {}
 _fb_verify_until: dict[str, float] = {}
 _trip_end_near: dict[str, bool] = {}
 _trip_end_hold_logged: set[str] = set()
 _completed_notified: set[str] = set()
+_fb_suppress_logged: set[str] = set()
 _was_idle = False
 _last_good_refresh: Optional[datetime] = None
 _last_good_location: Optional[str] = None
@@ -1852,7 +1854,9 @@ def _reset_fallback_state() -> None:
     _fb_toward_streak.clear()
     _fb_source_seen.clear()
     _fb_outside_end.clear()
+    _fb_wrong_way.clear()
     _fb_verify_until.clear()
+    _fb_suppress_logged.clear()
 
 
 def check_location_fallback(
@@ -1911,7 +1915,16 @@ def check_location_fallback(
     moving_toward_dest = _update_fb_direction(entry, lat, lon, now_ts)
     toward_streak = _fb_toward_streak.get(name, 0)
     confirmed_toward = moving_toward_dest is True and toward_streak >= FB_DIR_CONFIRM_STREAK
-    not_away = moving_toward_dest is not False
+
+    # Latch a wrong-direction verdict for the rest of this window. Once the
+    # bus has been seen moving away from the destination, keep suppressing
+    # zone alerts even if it later stops and the direction becomes unknown.
+    # The latch clears only after sustained movement back toward it.
+    if moving_toward_dest is False:
+        _fb_wrong_way[name] = True
+    elif confirmed_toward:
+        _fb_wrong_way.pop(name, None)
+    wrong_way = _fb_wrong_way.get(name, False)
 
     def _zone_dist(zone_key: str) -> Optional[tuple[float, float]]:
         """Return (distance_m, radius_m) if zone resolves, else None."""
@@ -1964,6 +1977,17 @@ def check_location_fallback(
 
     approach_ok = source_gate and outside_gate
 
+    # The bus is on the schedule's source->destination leg when either it was
+    # seen near the source and has not gone the wrong way since, or it is
+    # currently moving toward the destination. A wrong-way pass that later
+    # stops inside a zone stays blocked by the wrong_way latch.
+    leg_ok = (approach_ok and not wrong_way) or confirmed_toward
+
+    def _leg_reason() -> str:
+        if wrong_way:
+            return "moving away from destination"
+        return "not approaching from schedule source"
+
     fired_this_poll = False
 
     # Stage 1: time-to-leave zone entry (requires movement from anchor so a
@@ -1974,11 +1998,20 @@ def check_location_fallback(
             dist, zrad = z
             depart_gate = float(entry.get("trip_start_distance_m", 50))
             if dist <= zrad and _moved_from_anchor_m() >= depart_gate:
-                queue_notify(alert.get("notification", "") + tails)
-                _travel_alert_fired[name] = True
-                _fb_trigger_point = (lat, lon)
-                fired_this_poll = True
-                log(f"[fallback] {name}: time-to-leave zone entry")
+                if leg_ok:
+                    queue_notify(alert.get("notification", "") + tails)
+                    _travel_alert_fired[name] = True
+                    _fb_trigger_point = (lat, lon)
+                    fired_this_poll = True
+                    log(f"[fallback] {name}: time-to-leave zone entry")
+                else:
+                    key = f"{name}:time-to-leave"
+                    if key not in _fb_suppress_logged:
+                        _fb_suppress_logged.add(key)
+                        log(
+                            f"[fallback] {name}: time-to-leave zone entered "
+                            f"but {_leg_reason()}, suppressed"
+                        )
 
     # Stage 2: last call — moved past the trigger point
     if (
@@ -1994,12 +2027,21 @@ def check_location_fallback(
             Point(_fb_trigger_point[1], _fb_trigger_point[0])
         ) * 111320
         if trig > last_call_m:
-            queue_notify(
-                "Last call to leave! " + alert.get("notification", "") + tails
-            )
-            _last_call_fired[name] = True
-            fired_this_poll = True
-            log(f"[fallback] {name}: last call ({trig:.0f}m past trigger)")
+            if leg_ok:
+                queue_notify(
+                    "Last call to leave! " + alert.get("notification", "") + tails
+                )
+                _last_call_fired[name] = True
+                fired_this_poll = True
+                log(f"[fallback] {name}: last call ({trig:.0f}m past trigger)")
+            else:
+                key = f"{name}:last-call"
+                if key not in _fb_suppress_logged:
+                    _fb_suppress_logged.add(key)
+                    log(
+                        f"[fallback] {name}: last call passed but "
+                        f"{_leg_reason()}, suppressed"
+                    )
 
     # Stage 3: boarding zone entry (only while approaching from the source
     # and not moving away from the destination)
@@ -2007,7 +2049,7 @@ def check_location_fallback(
         z = _zone_dist("boarding_zone")
         if z is not None:
             dist, zrad = z
-            if dist <= zrad and not_away and approach_ok:
+            if dist <= zrad and leg_ok:
                 boarding_location = alert.get("boarding_location") or "boarding point"
                 notify_alert_message(
                     f"Bus arrived at {boarding_location}" + tails
@@ -2015,13 +2057,14 @@ def check_location_fallback(
                 _boarding_notified[name] = True
                 fired_this_poll = True
                 log(f"[fallback] {name}: boarding zone entry")
-            elif dist <= zrad and not approach_ok:
-                log(
-                    f"[fallback] {name}: boarding zone entered but "
-                    "not approaching from schedule source, suppressed"
-                )
-            elif dist <= zrad and not not_away:
-                log(f"[fallback] {name}: boarding zone entered but moving away, suppressed")
+            elif dist <= zrad:
+                key = f"{name}:boarding"
+                if key not in _fb_suppress_logged:
+                    _fb_suppress_logged.add(key)
+                    log(
+                        f"[fallback] {name}: boarding zone entered but "
+                        f"{_leg_reason()}, suppressed"
+                    )
 
     # Stage 4: end zone -> COMPLETED (deferred until boarding fired if a
     # boarding zone is configured, since its radius can be smaller and sit
